@@ -28,6 +28,16 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
     protected ilCtrl $ctrl;
     protected ilGlobalTemplateInterface $tpl;
     protected ilTree $tree;
+    protected ilObjectService $object;
+    protected ilObjUser $user;
+    protected ilRbacSystem $rbac;
+    protected ilAccessHandler $access;
+
+    /** commands that write data: accepted only in a POST checked by ilCtrl's CSRF token (SEC-ALL-01) */
+    private const WRITE_COMMANDS = ["create", "create_plug", "save", "update"];
+
+    /** learning progress of the current user, read once per object and per request (PERF-11) */
+    private static array $lp_cache = [];
 
     public function __construct()
     {
@@ -42,6 +52,41 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         $this->object = $DIC->object();
         $this->user = $DIC['ilUser'];
         $this->rbac = $DIC->rbac()->system();
+        $this->access = $DIC->access();
+    }
+
+    /**
+     * Escape a value for HTML text and attributes (SEC-CRD-01, SEC-ALL-03).
+     * The page XSL hands the properties to getElementHTML() with &, < and > already turned into
+     * entities (but not the quotes): existing entities are kept so "A &amp; B" is not shown as "&amp;".
+     */
+    private static function esc($value) : string
+    {
+        return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8', false);
+    }
+
+    /**
+     * Escape an URL built by ILIAS (ilCtrl link, goto.php, tile image) for an attribute
+     */
+    private static function escUrl($value) : string
+    {
+        return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+    }
+
+    /**
+     * True when the request is a POST that went through ilCtrl's CSRF check.
+     * For this class (no ilCtrlSecurityInterface), ilCtrl validates the token only when cmd=post,
+     * which is what the form action of ilPropertyFormGUI uses.
+     */
+    private function isCheckedPost() : bool
+    {
+        global $DIC;
+        if ($DIC->http()->request()->getMethod() !== "POST") {
+            return false;
+        }
+        $query = $DIC->http()->wrapper()->query();
+        return $query->has("cmd")
+            && $query->retrieve("cmd", $DIC->refinery()->kindlyTo()->string()) === "post";
     }
 
     /**
@@ -56,6 +101,11 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
                 // perform valid commands
                 $cmd = $this->ctrl->getCmd();
                 if (in_array($cmd, array("create", "create_plug", "save", "edit", "update", "cancel", "downloadFile"))) {
+                    if (in_array($cmd, self::WRITE_COMMANDS) && !$this->isCheckedPost()) {
+                        $this->tpl->setOnScreenMessage("failure", $this->lng->txt("permission_denied"), true);
+                        $this->returnToParent();
+                        return;
+                    }
                     $this->$cmd();
                 }
                 break;
@@ -64,9 +114,10 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
 
     private static function get_inline_js() : string
     {
-        $root_course = dciSkin_tabs::getRootCourse($_GET['ref_id']);
+        // dciSkin_tabs / dciCourse come from the DciSkin plugin: without it, no mandatory pre-check
+        $root_course = class_exists("dciSkin_tabs") ? dciSkin_tabs::getRootCourse($_GET['ref_id']) : false;
         $mandatory_objects = [];
-        if (!empty($root_course)) {
+        if (!empty($root_course) && class_exists("dciCourse")) {
             $mandatory_objects = dciCourse::get_mandatory_objects($root_course['obj_id']);
         }
         
@@ -74,14 +125,14 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         ?>
         <script>
             window.addEventListener('DOMContentLoaded', () => {
-                const fieldObject = document.querySelector('select[name=ref_id]');
-                const fieldMandatory = document.querySelector('input[name=mandatory]');
+                const fieldObject = document.querySelector('select[name=card_ref_id]');
+                const fieldMandatory = document.querySelector('input[name=card_mandatory]');
     
                 const updateMandatory = () => {
                     const mandatoryObjects = <?= json_encode($mandatory_objects); ?>;
                     
                     if (fieldObject && fieldMandatory && Array.isArray(mandatoryObjects)) {
-                        fieldMandatory.checked = mandatoryObjects.some(obj => obj.ref_id === fieldObject.value);
+                        fieldMandatory.checked = mandatoryObjects.some(obj => String(obj.ref_id) === fieldObject.value);
                     }
                 }
     
@@ -148,7 +199,7 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
     {
         $form = new ilPropertyFormGUI();
 
-        $root_course = dciSkin_tabs::getRootCourse($_GET['ref_id']);
+        $root_course = class_exists("dciSkin_tabs") ? dciSkin_tabs::getRootCourse($_GET['ref_id']) : false;
 
         $subTree = [];
         if (!empty($root_course['ref_id'])) {
@@ -221,6 +272,11 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         // mandatory
         $input_mandatory = new ilCheckboxInputGUI($this->plugin->txt("mandatory"), 'card_mandatory');
         $input_mandatory->setRequired(false);
+        // the checkbox changes the learning progress of the course: only for who may edit it (SEC-CRD-03)
+        if (!$this->canEditCourseLP($root_course)) {
+            $input_mandatory->setDisabled(true);
+            $input_mandatory->setInfo($this->plugin->txt("mandatory_no_lp_permission"));
+        }
         $form->addItem($input_mandatory);
         
         // save and cancel commands
@@ -241,8 +297,9 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             $select_layout->setValue($prop['layout']);
             $select_type->setValue($prop['type']);
 
-            if (!emptY($prop['thumbnail'])) {
-                $fileObj = new ilObjFile($prop['thumbnail'], false);
+            // the file may be gone (deleted card restored from the page history, import): no image then
+            if (!empty($prop['thumbnail']) && ilObject::_lookupType((int) $prop['thumbnail']) === "file") {
+                $fileObj = new ilObjFile((int) $prop['thumbnail'], false);
                 if (!empty($fileObj)) {
                     $_SESSION[__CLASS__]['allowedFiles'][$fileObj->getId()] = true;
                     $this->ctrl->setParameter($this, 'id', $fileObj->getId());
@@ -263,6 +320,19 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
     protected function saveForm(ilPropertyFormGUI $form, bool $a_create) : bool
     {
         if ($form->checkInput()) {
+            /** @var ilImageFileInputGUI $thumbnail_input */
+            $thumbnail_input = $form->getItemByPostVar('card_thumbnail');
+            // SEC-CRD-05: the uploaded file must be a GIF, JPEG or PNG image, not only have the extension
+            if (!empty($_FILES["card_thumbnail"]["name"])) {
+                $tmp_name = (string) ($_FILES["card_thumbnail"]["tmp_name"] ?? "");
+                $image_info = ($tmp_name !== "" && is_uploaded_file($tmp_name)) ? @getimagesize($tmp_name) : false;
+                if ($image_info === false || !in_array($image_info[2], [IMAGETYPE_GIF, IMAGETYPE_JPEG, IMAGETYPE_PNG], true)) {
+                    $thumbnail_input->setAlert($this->lng->txt("form_msg_file_wrong_file_type"));
+                    $this->tpl->setOnScreenMessage("failure", $this->lng->txt("form_input_not_valid"));
+                    return false;
+                }
+            }
+
             $properties = $this->getProperties();
 
             $properties['ref_id'] = $form->getInput('card_ref_id');
@@ -276,46 +346,131 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             $properties['duration'] = (intval($duration["dd"])*24 + intval($duration["hh"])) . ':' . intval($duration["mm"]);
 
             $mandatory = $form->getInput('card_mandatory');
-            $root_course = dciSkin_tabs::getRootCourse($_GET['ref_id']);
-    
-            dciCourse::update_mandatory_object($root_course['obj_id'], $properties['ref_id'], $mandatory);
+            $root_course = class_exists("dciSkin_tabs") ? dciSkin_tabs::getRootCourse($_GET['ref_id']) : false;
 
-            foreach(["thumbnail" => "card_thumbnail"] as $key => $post_var) {
-                if (!empty($_FILES[$post_var]["name"])) {
-                    $old_file_id = empty($properties[$key]) ? null : $properties[$key];
+            // SEC-CRD-03 / CON-17: only with edit_learning_progress on the course, through the LP API
+            if (!empty($root_course['obj_id']) && $this->canEditCourseLP($root_course)) {
+                $this->updateMandatoryObject((int) $root_course['obj_id'], (int) $properties['ref_id'], !empty($mandatory));
+            }
 
-                    $fileObj = new ilObjFile((int) $old_file_id, false);
-                    $fileObj->setType("file");
-                    $fileObj->setTitle($_FILES[$post_var]["name"]);
-                    $fileObj->setDescription("");
-                    $fileObj->setFileName($_FILES[$post_var]["name"]);
-                    $fileObj->setMode("filelist");
-                    if (empty($old_file_id)) {
-                        $fileObj->create();
-                    } else {
-                        $fileObj->update();
-                    }
+            // CON-03 / SEC-CRD-04: a new image always gets a new file (the old one may be shared with copies
+            // made before 0.1.2); the old file is deleted once the page is saved, if no other card uses it
+            $old_thumbnail = (int) ($properties['thumbnail'] ?? 0);
+            $new_file = null;
+            if (!empty($_FILES["card_thumbnail"]["name"])) {
+                $new_file = new ilObjFile(0, false);
+                $new_file->setType("file");
+                $new_file->setTitle($_FILES["card_thumbnail"]["name"]);
+                $new_file->setDescription("");
+                $new_file->setFileName($_FILES["card_thumbnail"]["name"]);
+                $new_file->setMode(ilObjFile::MODE_FILELIST);
+                $new_file->create();
 
-                    // upload file to filesystem
-                    if ($_FILES[$post_var]["tmp_name"] !== "") {
-                        $fileObj->getUploadFile(
-                            $_FILES[$post_var]["tmp_name"],
-                            $_FILES[$post_var]["name"]
-                        );
-                    }
-
-                    $properties[$key] = $fileObj->getId();
+                // upload file to filesystem
+                if ($_FILES["card_thumbnail"]["tmp_name"] !== "") {
+                    $new_file->getUploadFile(
+                        $_FILES["card_thumbnail"]["tmp_name"],
+                        $_FILES["card_thumbnail"]["name"]
+                    );
                 }
+
+                $properties['thumbnail'] = $new_file->getId();
+            } elseif ($thumbnail_input->getDeletionFlag()) {
+                // "delete" checkbox of the image field (was ignored)
+                $properties['thumbnail'] = "";
             }
 
             if ($a_create) {
-                return $this->createElement($properties);
+                $saved = $this->createElement($properties);
             } else {
-                return $this->updateElement($properties);
+                $saved = $this->updateElement($properties);
             }
+
+            if (!$saved && $new_file !== null) {
+                ilCardPlugin::deleteThumbnailIfUnused($new_file->getId());
+            }
+            if ($saved && $old_thumbnail > 0 && (int) $properties['thumbnail'] !== $old_thumbnail) {
+                ilCardPlugin::deleteThumbnailIfUnused($old_thumbnail);
+            }
+            return $saved;
         }
 
         return false;
+    }
+
+    /**
+     * May the current user change the learning progress settings of the course? (SEC-CRD-03)
+     */
+    private function canEditCourseLP($root_course) : bool
+    {
+        return !empty($root_course['ref_id'])
+            && $this->access->checkAccess("edit_learning_progress", "", (int) $root_course['ref_id']);
+    }
+
+    /**
+     * Add or remove an object from the course's LP collection, through the ILIAS LP API (CON-17).
+     * As before, a course whose LP is not a collection yet is switched to "collection of objects"
+     * when an object is set mandatory, but the editor is now told about it; an objective-based
+     * course is never changed.
+     * The mode stored for the course is used (as DciSkin's dciCourse does), not ilObjectLP's current
+     * mode, which is "deactivated" while the learning progress is switched off globally.
+     */
+    private function updateMandatoryObject(int $course_obj_id, int $ref_id, bool $mandatory) : void
+    {
+        if (empty($ref_id)) {
+            return;
+        }
+
+        $olp = ilObjectLP::getInstance($course_obj_id);
+        $mode = ilLPObjSettings::_lookupDBMode($course_obj_id);
+
+        if ($mandatory) {
+            // same list as the LP screen of the course: other entries would be dropped by ILIAS
+            $course_ref_ids = ilObject::_getAllReferences($course_obj_id);
+            $possible = (new ilLPCollectionOfRepositoryObjects(0, ilLPObjSettings::LP_MODE_COLLECTION))
+                ->getPossibleItems((int) end($course_ref_ids));
+            if (!in_array($ref_id, $possible)) {
+                $this->tpl->setOnScreenMessage("info", $this->plugin->txt("mandatory_not_possible"), true);
+                return;
+            }
+        }
+
+        if ($mode !== ilLPObjSettings::LP_MODE_COLLECTION) {
+            if (!$mandatory) {
+                return;
+            }
+            if ($mode === ilLPObjSettings::LP_MODE_OBJECTIVES
+                || !in_array(ilLPObjSettings::LP_MODE_COLLECTION, $olp->getValidModes())) {
+                $this->tpl->setOnScreenMessage("info", $this->plugin->txt("mandatory_lp_mode_kept"), true);
+                return;
+            }
+            $settings = new ilLPObjSettings($course_obj_id);
+            $settings->setMode(ilLPObjSettings::LP_MODE_COLLECTION);
+            $settings->update(false);
+            $olp->resetCaches();
+            $this->tpl->setOnScreenMessage("info", $this->plugin->txt("mandatory_lp_mode_switched"), true);
+        }
+
+        $collection = new ilLPCollectionOfRepositoryObjects($course_obj_id, ilLPObjSettings::LP_MODE_COLLECTION);
+        if ($mandatory) {
+            // an entry left by another LP mode is seen as assigned by ILIAS, which then writes
+            // nothing: convert it to the collection mode, as dciCourse::update_mandatory_object() did
+            // (DciSkin and the dashboard only read the entries with lpmode = collection)
+            global $DIC;
+            $db = $DIC->database();
+            $db->manipulateF(
+                "UPDATE ut_lp_collections SET lpmode = %s WHERE obj_id = %s AND item_id = %s AND lpmode <> %s",
+                ['integer', 'integer', 'integer', 'integer'],
+                [ilLPObjSettings::LP_MODE_COLLECTION, $course_obj_id, $ref_id, ilLPObjSettings::LP_MODE_COLLECTION]
+            );
+            $collection->activateEntries([$ref_id]);
+        } else {
+            $collection->deactivateEntries([$ref_id]);
+        }
+
+        if ($olp->isActive()) {
+            ilLPStatusWrapper::_refreshStatus($course_obj_id);
+        }
     }
 
     /**
@@ -339,10 +494,23 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
      */
     public function getElementHTML(string $a_mode, array $a_properties, string $a_plugin_version) : string
     {
-        $ref_id = $a_properties['ref_id'];
+        $ref_id = (int) ($a_properties['ref_id'] ?? 0);
         $obj = ilObjectFactory::getInstanceByRefId($ref_id, false);
-        if (empty($obj)) return "Invalid object (Ref id: " . $ref_id . ")";
-        
+        if (empty($obj)) {
+            // SEC-CRD-06: target deleted, or cleared by the import: shown to the editor only
+            return $a_mode === "edit" ? "Invalid object (Ref id: " . $ref_id . ")" : "";
+        }
+
+        // SEC-CRD-02: nothing about an object the reader may not see (title, description, image, link)
+        if (!$this->access->checkAccess("visible", "", $ref_id)) {
+            if ($a_mode === "edit") {
+                return '<div class="kalamun-card kalamun-card_no-access">'
+                    . self::esc($this->lng->txt("msg_no_perm_read") . " (Ref id: " . $ref_id . ")")
+                    . '</div>';
+            }
+            return "";
+        }
+
         $obj_id = $obj->getId();
         $type = $obj->getType();
         $title = !empty($a_properties['title']) ? $a_properties['title'] : $obj->getTitle();
@@ -353,8 +521,9 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         $ending_date = !empty($a_properties['ending_date']) ? $a_properties['ending_date'] : false;
         $duration = !empty($a_properties['duration']) ? explode(":", $a_properties['duration']) : false;
 
-        $user_has_access = $this->rbac->checkAccessOfUser($this->user->getId(), "read", $ref_id);
-        $status = ($type !== "file" && ($obj->getOfflineStatus() || !$user_has_access)) ? 'offline' : 'online';
+        // SEC-CRD-02: ilAccess (RBAC, availability, preconditions) instead of the raw RBAC check; no link without "read"
+        $user_has_access = $this->access->checkAccess("read", "", $ref_id);
+        $status = (($type !== "file" && $obj->getOfflineStatus()) || !$user_has_access) ? 'offline' : 'online';
 
         $starting_date_timestamp = false;
         if (!empty($starting_date)) {
@@ -372,8 +541,9 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         // thumbnail
         $tile_image_path = "";
         $tile_image_exists = false;
-        if (!empty($a_properties['thumbnail'])) {
-            $fileObj = new ilObjFile($a_properties['thumbnail'], false);
+        // the file may be gone (deleted card restored from the page history, import): tile image then
+        if (!empty($a_properties['thumbnail']) && ilObject::_lookupType((int) $a_properties['thumbnail']) === "file") {
+            $fileObj = new ilObjFile((int) $a_properties['thumbnail'], false);
             if (!empty($fileObj)) {
                 $_SESSION[__CLASS__]['allowedFiles'][$fileObj->getId()] = true;
                 $this->ctrl->setParameter($this, 'id', $fileObj->getId());
@@ -383,14 +553,22 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         }
 
         if (empty($tile_image_exists)) {
-            $obj_properties = \ILIAS\Object\ilObjectDIC::dic()['object_properties_agregator']->getFor($obj_id, $type);
-            $tile_image_path = $obj_properties->getPropertyTileImage()->getTileImage()->getSrcUrlForLegacyForm();
+            // ILIAS 11: \ILIAS\Object\ilObjectDIC is gone, object properties are reached through the object itself
+            $tile_image = $obj->getObjectProperties()->getPropertyTileImage()->getTileImage();
+            $tile_image_path = $tile_image !== null ? $tile_image->getSrcUrlForLegacyForm() : "";
             $tile_image_exists = !empty($tile_image_path);
         }
 
 
         // learning progress
-        $typical_learning_time = ilMDEducational::_getTypicalLearningTimeSeconds($obj_id);
+        // ILIAS 11: ilMDEducational is gone, the typical learning time is read through the LOM service
+        global $DIC;
+        $lom = $DIC->learningObjectMetadata();
+        $typical_learning_time = $lom->dataHelper()->durationToSeconds(
+            $lom->read($obj_id, $obj_id, $type, $lom->paths()->firstTypicalLearningTime())
+                ->firstData($lom->paths()->firstTypicalLearningTime())
+                ->value()
+        );
 
         $permalink = "";
         if ($type == "lm") {
@@ -468,19 +646,31 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
                 $lp_percent = ($lp_completed ? 100 : 0);
             }
         } else {
-            $lp = ilLearningProgress::_getProgress($this->user->getId(), $obj_id);
-            $lp_percent = ($lp['spent_seconds'] ?? 0) < 60 ? 0 : ilLPStatus::_lookupPercentage($obj_id, $this->user->getId());
-            $lp_in_progress = !empty(ilLPStatus::_lookupInProgressForObject($obj_id, [$this->user->getId()]));
-            $lp_completed = ilLPStatus::_hasUserCompleted($obj_id, $this->user->getId());
-            $lp_failed = !empty(ilLPStatus::_lookupFailedForObject($obj_id, [$this->user->getId()]));
+            // PERF-11: one status read instead of three, and each object read once per request
+            if (!isset(self::$lp_cache[$obj_id])) {
+                $user_id = $this->user->getId();
+                $lp_cached = ilLearningProgress::_getProgress($user_id, $obj_id);
+                $lp_status_num = ilLPStatus::_lookupStatus($obj_id, $user_id);
+                self::$lp_cache[$obj_id] = [
+                    "lp" => $lp_cached,
+                    "status" => $lp_status_num,
+                    "percent" => ($lp_cached['spent_seconds'] ?? 0) < 60 ? 0 : ilLPStatus::_lookupPercentage($obj_id, $user_id),
+                    "progresses" => class_exists("dciCourse") ? dciCourse::get_obj_progress($obj_id, $user_id) : [],
+                ];
+            }
+            $lp = self::$lp_cache[$obj_id]["lp"];
+            $lp_percent = self::$lp_cache[$obj_id]["percent"];
+            $lp_in_progress = self::$lp_cache[$obj_id]["status"] === ilLPStatus::LP_STATUS_IN_PROGRESS_NUM;
+            $lp_completed = self::$lp_cache[$obj_id]["status"] === ilLPStatus::LP_STATUS_COMPLETED_NUM;
+            $lp_failed = self::$lp_cache[$obj_id]["status"] === ilLPStatus::LP_STATUS_FAILED_NUM;
             $lp_downloaded = ($lp['visits'] ?? 0) > 0 && $type == "file";
             $has_tests = false;
             $lp_success_status = "unknown";
             $lp_scores = [];
-            
+
             $lp_progresses = [];
             if (class_exists("dciCourse")) {
-                $lp_progresses = dciCourse::get_obj_progress($obj_id, $this->user->getId());
+                $lp_progresses = self::$lp_cache[$obj_id]["progresses"];
                 if (count($lp_progresses) > 0) {
                     foreach($lp_progresses as $progress) {
                         if (!empty($progress->c_max)) $has_tests = true;
@@ -494,7 +684,7 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         }
         
         $nice_spent_minutes = str_replace("00:", "", gmdate("H:i",($lp['spent_seconds'] ?? 0))) . " min";
-        $nice_learning_time = (!empty($duration[0]) ? $duration[0] . "h " : "") . $duration[1] . "min";
+        $nice_learning_time = (!empty($duration[0]) ? $duration[0] . "h " : "") . ($duration[1] ?? 0) . "min";
         
         if( empty( $lp_percent ) && ($lp_completed || $lp_downloaded)) {
             $lp_percent = 100;
@@ -526,18 +716,18 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
 
         ob_start();
         ?>
-        <div class="kalamun-card" data-status="<?= $status; ?>" data-layout="<?= $layout; ?>" data-type="<?= $type; ?>" data-content-type="<?= $content_type; ?>" data-id="<?= $ref_id; ?>" data-has-progress="<?= $has_progress; ?>" data-lp-percent="<?= $lp_percent; ?>" data-has-tests="<?= $has_tests; ?>">
+        <div class="kalamun-card" data-status="<?= self::esc($status); ?>" data-layout="<?= self::esc($layout); ?>" data-type="<?= self::esc($type); ?>" data-content-type="<?= self::esc($content_type); ?>" data-id="<?= (int) $ref_id; ?>" data-has-progress="<?= self::esc($has_progress); ?>" data-lp-percent="<?= self::esc($lp_percent); ?>" data-has-tests="<?= self::esc($has_tests); ?>">
             <?php if ($this->ctrl->getCmd() == "edit") {
                 ?><div class="kalamun-card_prevent-link"></div><?php
             } ?>
             <div class="kalamun-card_inner">
                 <div class="kalamun-card_image">
-                    <?= $typical_learning_time ? '<div class="kalamun-card_learning-time"><span class="icon-clock"></span> ' . $nice_learning_time . '</div>' : ''; ?>
+                    <?= $typical_learning_time ? '<div class="kalamun-card_learning-time"><span class="icon-clock"></span> ' . self::esc($nice_learning_time) . '</div>' : ''; ?>
                     <?= (!$has_tests && ($lp_completed || $lp_downloaded)) ? '<div class="kalamun-card_status"><span class="icon-done"></span></div>' : ''; ?>
                     <?php
                     if ($has_tests && count($lp_scores) > 0 && ($lp_completed || $lp_failed)) {
                         ?>
-                        <div class="kalamun-card_status kalamun-card_scores result-<?= $lp_success_status; ?>">
+                        <div class="kalamun-card_status kalamun-card_scores result-<?= self::esc($lp_success_status); ?>">
                             <?php
                             foreach ($lp_scores as $score) {
                                 if ($score == "") continue;
@@ -550,19 +740,19 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
                     }
                     ?>
                     <?= $ui_elements['progress_bar']; ?>
-                    <?= ($status === 'online' && !empty($permalink)) ? '<a href="' . $permalink . '" title="' . addslashes($title) . '">' : ''; ?>
-                        <?= ($tile_image_exists ? '<img src="' . $tile_image_path . '" class="kalamun-card_thumbnail" />' : '<span class="kalamun-card_thumbnail"></span>'); ?>
+                    <?= ($status === 'online' && !empty($permalink)) ? '<a href="' . self::escUrl($permalink) . '" title="' . self::esc($title) . '">' : ''; ?>
+                        <?= ($tile_image_exists ? '<img src="' . self::escUrl($tile_image_path) . '" class="kalamun-card_thumbnail" />' : '<span class="kalamun-card_thumbnail"></span>'); ?>
                     <?= ($status === 'online' && !empty($permalink)) ? '</a>' : ''; ?>
                 </div>
                 <div class="kalamun-card_body">
                     <div class="kalamun-card_title">
-                        <?= ($status === 'online' && !empty($permalink)) ? '<a href="' . $permalink . '" title="' . addslashes($title) . '">' : ''; ?>
-                            <?= $title; ?>
+                        <?= ($status === 'online' && !empty($permalink)) ? '<a href="' . self::escUrl($permalink) . '" title="' . self::esc($title) . '">' : ''; ?>
+                            <?= self::esc($title); ?>
                         <?= ($status === 'online' && !empty($permalink)) ? '</a>' : ''; ?>
                     </div>
                     <?php
                     if (!empty($description)) { ?>
-                        <div class="kalamun-card_description"><?= $description; ?></div>
+                        <div class="kalamun-card_description"><?= self::esc($description); ?></div>
                     <?php }
                     ?>
                     <?php
@@ -586,7 +776,7 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
                     <?php }
                     ?>
                     <div class="kalamun-card_cta">
-                        <?= ($status === 'online' && !empty($permalink)) ? '<a href="' . $permalink . '" title="' . addslashes($title) . '">' : ''; ?>
+                        <?= ($status === 'online' && !empty($permalink)) ? '<a href="' . self::escUrl($permalink) . '" title="' . self::esc($title) . '">' : ''; ?>
                             <?= $ui_elements["cta"]; ?>
                         <?= ($status === 'online' && !empty($permalink)) ? '</a>' : ''; ?>
                     </div>
@@ -604,10 +794,18 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
      */
     function downloadFile() : void
     {
-        $file_id = (int) $_GET['id'];
-        if ($_SESSION[__CLASS__]['allowedFiles'][$file_id]) {
+        $file_id = (int) ($_GET['id'] ?? 0);
+        if (!empty($_SESSION[__CLASS__]['allowedFiles'][$file_id]) && ilObject::_lookupType($file_id) === "file") {
+            global $DIC;
             $fileObj = new ilObjFile($file_id, false);
-            $fileObj->sendFile();
+            // SEC-CRD-04: serve the image straight from the resource storage. ilObjFile::sendFile()
+            // increments the download counter and writes the object at every display of the card.
+            $rid = $fileObj->getResourceId() !== "" ? $DIC->resourceStorage()->manage()->find($fileObj->getResourceId()) : null;
+            if ($rid !== null) {
+                $DIC->resourceStorage()->consume()->inline($rid)->run();
+            } else {
+                $fileObj->sendFile();
+            }
         } else {
             throw new ilException('not allowed');
         }

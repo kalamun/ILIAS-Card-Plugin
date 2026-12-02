@@ -37,3 +37,7 @@ progress_completed#:#Réussi
 progress_passed#:#Réussi
 progress_in_progress#:#En cours
 progress_failed#:#Echoué
+mandatory_no_lp_permission#:#Il faut le droit de modifier la progression d'apprentissage du cours pour changer ce réglage.
+mandatory_lp_mode_switched#:#Le mode de progression d'apprentissage du cours est passé à « Collection d'objets » pour que cet objet soit obligatoire.
+mandatory_lp_mode_kept#:#La progression d'apprentissage du cours n'utilise pas une collection d'objets : le réglage « obligatoire » n'a pas été appliqué.
+mandatory_not_possible#:#Ce type d'objet ne peut pas compter dans la progression d'apprentissage du cours : le réglage « obligatoire » n'a pas été appliqué.
