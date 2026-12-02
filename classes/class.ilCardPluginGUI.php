@@ -587,7 +587,7 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             //$permalink = "/ilias.php?baseClass=ilHTLMPresentationGUI&ref_id=" . $ref_id . "";
         } elseif ($type == "tst") {
             $this->ctrl->setParameterByClass("ilobjtestgui", "ref_id", $ref_id);
-            $permalink = $this->ctrl->getLinkTargetByClass("ilobjtestgui", "infoScreen");
+            $permalink = $this->getTestLaunchLink($obj, $ref_id);
             //$permalink = "/ilias.php?ref_id=133&cmd=infoScreen&cmdClass=ilobjtestgui&cmdNode=wx:rd&baseClass=ilrepositorygui&ref_id=133";
         } elseif ($type == "fold") {
             $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
@@ -828,6 +828,41 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         }
     }
 
+
+    /**
+     * Link that starts the test player directly (same targets as the launcher of ILIAS' test screen),
+     * so the test opens in the skin's modal without the info page in between.
+     * The player re-checks by itself read access, participant access, online status, dates,
+     * processing time, number of tries, waiting time and password: on failure it redirects
+     * to the test screen with a message.
+     */
+    private function getTestLaunchLink(ilObject $obj, int $ref_id) : string
+    {
+        $info_link = $this->ctrl->getLinkTargetByClass("ilobjtestgui", "infoScreen");
+        if (!$obj instanceof ilObjTest) {
+            return $info_link;
+        }
+
+        // exam conditions must be accepted in the launcher modal of the test screen: the player does not enforce them
+        if ($obj->getMainSettings()->getIntroductionSettings()->getExamConditionsCheckboxEnabled()) {
+            return $info_link;
+        }
+
+        global $DIC;
+        $test_session = (new ilTestSessionFactory($obj, $DIC->database(), $this->user))->getSession();
+        $passes_selector = new ilTestPassesSelector($DIC->database(), $obj);
+        $passes_selector->setActiveId($test_session->getActiveId());
+        $passes_selector->setLastFinishedPass($test_session->getLastFinishedPass());
+
+        $suspended = (count($passes_selector->getExistingPasses()) - count($passes_selector->getClosedPasses())) === 1;
+        $player_class = $obj->isFixedTest() ? ilTestPlayerFixedQuestionSetGUI::class : ilTestPlayerRandomQuestionSetGUI::class;
+
+        $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
+        return $this->ctrl->getLinkTargetByClass(
+            ["ilRepositoryGUI", "ilObjTestGUI", $player_class],
+            $suspended ? ilTestPlayerCommands::RESUME_PLAYER : ilTestPlayerCommands::INIT_TEST
+        );
+    }
 
     private function getUIElements($type, $content_type, $status, $permalink, $has_progress, $lp_percent, $lp_completed, $lp_in_progress, $lp_downloaded, $lp_failed, $ending_date_timestamp, $has_tests, $lp_scores) : array {
         $output = [
