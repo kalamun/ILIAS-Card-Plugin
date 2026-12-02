@@ -610,6 +610,10 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             $this->ctrl->setParameterByClass("ilobjsurveygui", "ref_id", $ref_id);
             $permalink = $this->ctrl->getLinkTargetByClass(["ilobjsurveygui", \ILIAS\Survey\Execution\LaunchGUI::class], "launch");
             ///ilias.php?baseClass=ilobjsurveygui&cmdNode=qo:18&cmdClass=ILIAS%5CSurvey%5CExecution%5CLaunchGUI&ref_id=101
+        } elseif ($type == "lti") {
+            $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
+            $permalink = $this->ctrl->getLinkTargetByClass("ilrepositorygui", "ilLTIConsumerContentGUI");
+            // https://eformation.dcilabs.fr/ilias.php?baseClass=ilrepositorygui&cmdNode=wy:nv:h1&cmdClass=ilLTIConsumerContentGUI&ref_id=959
         } else {
             $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
             $permalink = $this->ctrl->getLinkTargetByClass("ilrepositorygui", "view");
