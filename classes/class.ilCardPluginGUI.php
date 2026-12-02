@@ -612,7 +612,9 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             ///ilias.php?baseClass=ilobjsurveygui&cmdNode=qo:18&cmdClass=ILIAS%5CSurvey%5CExecution%5CLaunchGUI&ref_id=101
         } elseif ($type == "lti") {
             $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
-            $permalink = $this->ctrl->getLinkTargetByClass(["ilRepositoryGUI", "ilObjLTIConsumerGUI", "ilLTIConsumerContentGUI"], \ilLTIConsumerContentGUI::CMD_LAUNCH);
+            // showEmbedded: bare page that auto-submits the LTI launch form (no "Show content" button),
+            // so the tool loads directly in the skin's modal iframe, whatever the object's launch method
+            $permalink = $this->ctrl->getLinkTargetByClass(["ilRepositoryGUI", "ilObjLTIConsumerGUI", "ilLTIConsumerContentGUI"], \ilLTIConsumerContentGUI::CMD_SHOW_EMBEDDED);
             // https://eformation.dcilabs.fr/ilias.php?baseClass=ilrepositorygui&cmdNode=wy:nv:h1&cmdClass=ilLTIConsumerContentGUI&ref_id=959
         } else {
             $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
@@ -715,7 +717,18 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         if ($content_type == "web_step2" && (!$has_progress || $lp_percent < 50)) $status = 'offline';
 
         if ($type == "grp" && $obj->isRegistrationEnabled()) $status = 'online';
-        
+
+        // LTI: the provider can be withdrawn by the admin independently of the object (ilAccess does not check it),
+        // and the launch would end on an "access denied" error
+        if ($type == "lti") {
+            $provider = $obj instanceof ilObjLTIConsumer ? $obj->getProvider() : null;
+            if ($provider === null
+                || $provider->getAvailability() == ilLTIConsumeProvider::AVAILABILITY_NONE
+                || $provider->getProviderUrl() === '') {
+                $status = 'offline';
+            }
+        }
+
         $ui_elements = $this->getUIElements($type, $content_type, $status, $permalink, $has_progress, $lp_percent, $lp_completed, $lp_in_progress, $lp_downloaded, $lp_failed, $ending_date_timestamp, $has_tests, $lp_scores);
 
         ob_start();
