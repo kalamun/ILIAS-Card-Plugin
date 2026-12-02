@@ -608,7 +608,7 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             ///ilias.php?ref_id=107&cmd=showThreads&cmdClass=ilrepositorygui&cmdNode=wx&baseClass=ilRepositoryGUI
         } elseif ($type == "svy") {
             $this->ctrl->setParameterByClass("ilobjsurveygui", "ref_id", $ref_id);
-            $permalink = $this->ctrl->getLinkTargetByClass(["ilobjsurveygui", \ILIAS\Survey\Execution\LaunchGUI::class], "launch");
+            $permalink = $this->getSurveyLaunchLink($obj);
             ///ilias.php?baseClass=ilobjsurveygui&cmdNode=qo:18&cmdClass=ILIAS%5CSurvey%5CExecution%5CLaunchGUI&ref_id=101
         } elseif ($type == "lti") {
             $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
@@ -843,8 +843,20 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             return $info_link;
         }
 
+        $settings = $obj->getMainSettings();
+
         // exam conditions must be accepted in the launcher modal of the test screen: the player does not enforce them
-        if ($obj->getMainSettings()->getIntroductionSettings()->getExamConditionsCheckboxEnabled()) {
+        if ($settings->getIntroductionSettings()->getExamConditionsCheckboxEnabled()) {
+            return $info_link;
+        }
+
+        // the introduction is only displayed on the test screen
+        // (checked on the page XML: ilObjTest::getIntroduction() would render the whole page)
+        $intro_page_id = $settings->getIntroductionSettings()->getIntroductionPageId();
+        if ($settings->getIntroductionSettings()->getIntroductionEnabled()
+            && $intro_page_id !== null
+            && ilPageObject::_exists('tst', $intro_page_id)
+            && str_contains((new ilTestPage($intro_page_id))->getXMLContent(), '<PageContent')) {
             return $info_link;
         }
 
@@ -854,6 +866,12 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
         $passes_selector->setActiveId($test_session->getActiveId());
         $passes_selector->setLastFinishedPass($test_session->getLastFinishedPass());
 
+        // "use previous answers" is asked in the launcher modal of the test screen, from the 2nd attempt on
+        if ($settings->getParticipantFunctionalitySettings()->getUsePreviousAnswerAllowed()
+            && $passes_selector->getLastFinishedPass() >= 0) {
+            return $info_link;
+        }
+
         $suspended = (count($passes_selector->getExistingPasses()) - count($passes_selector->getClosedPasses())) === 1;
         $player_class = $obj->isFixedTest() ? ilTestPlayerFixedQuestionSetGUI::class : ilTestPlayerRandomQuestionSetGUI::class;
 
@@ -862,6 +880,65 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             ["ilRepositoryGUI", "ilObjTestGUI", $player_class],
             $suspended ? ilTestPlayerCommands::RESUME_PLAYER : ilTestPlayerCommands::INIT_TEST
         );
+    }
+
+    /**
+     * Link that starts / resumes the survey directly (same targets as the launcher of the survey's start page),
+     * so the survey opens in the skin's modal without the start page in between.
+     * LaunchGUI::start / resume re-init the code session, then ilSurveyExecutionGUI re-checks by itself
+     * the access, the code and the run state: on failure it redirects to the start page with a message.
+     * Cases needing the start page (code to enter, appraisee to choose, introduction, nothing to start)
+     * keep linking to it.
+     */
+    private function getSurveyLaunchLink(ilObject $obj) : string
+    {
+        $launch_class = ["ilobjsurveygui", \ILIAS\Survey\Execution\LaunchGUI::class];
+        $launch_link = $this->ctrl->getLinkTargetByClass($launch_class, "launch");
+        if (!$obj instanceof ilObjSurvey) {
+            return $launch_link;
+        }
+
+        // the introduction is only displayed on the start page
+        if (trim($obj->getIntroduction()) !== '') {
+            return $launch_link;
+        }
+
+        try {
+            global $DIC;
+            $domain = $DIC->survey()->internal()->domain();
+            $user_id = $this->user->getId();
+
+            // 360° / self-evaluation modes: the appraisee is chosen on the start page
+            if ($domain->modeFeatureConfig($obj->getMode())->usesAppraisees()) {
+                return $launch_link;
+            }
+
+            if (!$domain->access($obj->getRefId(), $user_id)->canStartSurvey()) {
+                return $launch_link;
+            }
+
+            // same code resolution as the start page (session code, or the code stored for the user)
+            $run_manager = $domain->execution()->run($obj, $user_id);
+            $run_manager->initSession();
+
+            // a code must be entered on the start page
+            if ($domain->participants()->status($obj, $user_id)->mustEnterCode($run_manager->getCode())) {
+                return $launch_link;
+            }
+
+            // already completed: the start page shows the message
+            if ($run_manager->hasFinished()) {
+                return $launch_link;
+            }
+
+            return $this->ctrl->getLinkTargetByClass(
+                $launch_class,
+                $run_manager->hasStarted() ? "resume" : "start"
+            );
+        } catch (Throwable $e) {
+            // e.g. ilWrongSurveyCodeException for an expired code in the session: the start page handles it
+            return $launch_link;
+        }
     }
 
     private function getUIElements($type, $content_type, $status, $permalink, $has_progress, $lp_percent, $lp_completed, $lp_in_progress, $lp_downloaded, $lp_failed, $ending_date_timestamp, $has_tests, $lp_scores) : array {
