@@ -168,7 +168,7 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             $this->returnToParent();
         }
         $form->setValuesByPost();
-        $this->tpl->setContent($form->getHTML());
+        $this->tpl->setContent($form->getHTML() . self::get_inline_js());
     }
 
     public function edit() : void
@@ -189,7 +189,7 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             $this->returnToParent();
         }
         $form->setValuesByPost();
-        $this->tpl->setContent($form->getHTML());
+        $this->tpl->setContent($form->getHTML() . self::get_inline_js());
     }
 
     /**
@@ -206,12 +206,24 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             $subTree = $this->tree->getSubTree($this->tree->getNodeData($root_course['ref_id']));
         }
         
-        $select_options = $this->buildTreeOptions($subTree, (int) ($root_course['ref_id'] ?? 0));
+        $tree_data = $this->buildTreeOptions($subTree, (int) ($root_course['ref_id'] ?? 0));
 
         // choose object
-        $input_ref_if = new ilSelectInputGUI($this->lng->txt("object"), "card_ref_id");
+        // custom dropdown (type pills, search, tree) over the native select
+        require_once __DIR__ . "/class.ilCardObjectPickerInputGUI.php";
+        $input_ref_if = new ilCardObjectPickerInputGUI($this->lng->txt("object"), "card_ref_id");
         $input_ref_if->setRequired(true);
-        $input_ref_if->setOptions($select_options);
+        $input_ref_if->setOptions($tree_data["options"]);
+        $input_ref_if->setItems($tree_data["items"]);
+        $input_ref_if->setLabels([
+            "search" => $this->plugin->txt("search"),
+            "filter_by_type" => $this->plugin->txt("filter_by_type"),
+            "all_types" => $this->plugin->txt("all_types"),
+            "no_matching_objects" => $this->plugin->txt("no_matching_objects"),
+            "objects_shown" => $this->plugin->txt("objects_shown"),
+        ]);
+        $this->tpl->addCss($this->plugin->getDirectory() . "/css/card_picker.css");
+        $this->tpl->addJavaScript($this->plugin->getDirectory() . "/js/card_picker.js");
         $form->addItem($input_ref_if);
 
         // thumbnail
@@ -314,44 +326,76 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
     }
 
     /**
-     * Options of the object select, in tree order: each object follows its parent, indented by its
-     * depth below the root course; siblings are sorted alphabetically.
-     * ilSelectInputGUI prints the option text as HTML: titles are escaped here, the indentation is made of &nbsp;
+     * Objects of the course in tree order (each object follows its parent, siblings sorted alphabetically).
+     * Returns the options of the native select (indented text, escaped: ilSelectInputGUI prints it as HTML)
+     * and the items for the custom dropdown (js/card_picker.js).
+     * @return array{options: array, items: array}
      */
     private function buildTreeOptions(array $sub_tree, int $root_ref_id) : array
     {
         $children = [];
+        $root = null;
         foreach ($sub_tree as $node) {
             if ((int) $node['ref_id'] === $root_ref_id) {
+                $root = $node;
                 continue;
             }
             $children[(int) $node['parent']][] = $node;
         }
 
-        $options = [];
-        $root = null;
-        foreach ($sub_tree as $node) {
-            if ((int) $node['ref_id'] === $root_ref_id) {
-                $root = $node;
-                break;
+        $type_cache = [];
+        $type_info = function (string $type) use (&$type_cache) : array {
+            if (!isset($type_cache[$type])) {
+                $label = $this->lng->exists("obj_" . $type) ? $this->lng->txt("obj_" . $type) : "";
+                if ($label === "" && class_exists("ilObjectPlugin")) {
+                    try {
+                        $label = (string) ilObjectPlugin::lookupTxtById($type, "obj_" . $type);
+                    } catch (Throwable $e) {
+                        $label = "";
+                    }
+                }
+                $type_cache[$type] = [
+                    "label" => $label !== "" ? $label : $type,
+                    "icon" => (string) ilObject::_getIcon(0, "tiny", $type),
+                ];
             }
-        }
+            return $type_cache[$type];
+        };
+
+        $options = [];
+        $items = [];
+        $add = function (array $node, int $depth) use (&$options, &$items, $type_info) : void {
+            $info = $type_info((string) $node['type']);
+            $label = $node['title'] . " (" . $node['type'] . " / " . $node['last_update'] . ")";
+            $options[$node['ref_id']] = ($depth > 0 ? str_repeat("&nbsp;&nbsp;&nbsp;&nbsp;", $depth - 1) . "&nbsp;&nbsp;└&nbsp;" : "")
+                . self::esc($label);
+            $items[] = [
+                "ref_id" => (int) $node['ref_id'],
+                "parent" => (int) $node['parent'],
+                "depth" => $depth,
+                "title" => (string) $node['title'],
+                "type" => (string) $node['type'],
+                "type_label" => $info["label"],
+                "icon" => $info["icon"],
+                "date" => substr((string) $node['last_update'], 0, 10),
+            ];
+        };
+
         if ($root !== null) {
-            $options[$root['ref_id']] = self::esc($root['title'] . " (" . $root['type'] . " / " . $root['last_update'] . ")");
+            $add($root, 0);
         }
 
-        $walk = function (int $parent_ref_id, int $level) use (&$walk, &$options, $children) : void {
+        $walk = function (int $parent_ref_id, int $level) use (&$walk, $children, $add) : void {
             $nodes = $children[$parent_ref_id] ?? [];
             usort($nodes, fn($a, $b) => strnatcasecmp((string) $a['title'], (string) $b['title']));
             foreach ($nodes as $node) {
-                $options[$node['ref_id']] = str_repeat("&nbsp;&nbsp;&nbsp;&nbsp;", $level - 1) . "&nbsp;&nbsp;└&nbsp;"
-                    . self::esc($node['title'] . " (" . $node['type'] . " / " . $node['last_update'] . ")");
+                $add($node, $level);
                 $walk((int) $node['ref_id'], $level + 1);
             }
         };
         $walk($root_ref_id, 1);
 
-        return $options;
+        return ["options" => $options, "items" => $items];
     }
 
     protected function saveForm(ilPropertyFormGUI $form, bool $a_create) : bool

@@ -28,3 +28,8 @@ mandatory_no_lp_permission#:#Serve il permesso di modificare il progresso di app
 mandatory_lp_mode_switched#:#La modalità del progresso di apprendimento del corso è stata impostata su "Collezione di oggetti" perché questo oggetto sia obbligatorio.
 mandatory_lp_mode_kept#:#Il progresso di apprendimento del corso non usa una collezione di oggetti: l'impostazione "obbligatorio" non è stata applicata.
 mandatory_not_possible#:#Questo tipo di oggetto non può far parte del progresso di apprendimento del corso: l'impostazione "obbligatorio" non è stata applicata.
+search#:#Cerca
+filter_by_type#:#Filtra per tipo
+all_types#:#Tutti
+no_matching_objects#:#Nessun oggetto corrispondente
+objects_shown#:#%s oggetti mostrati

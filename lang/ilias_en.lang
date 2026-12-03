@@ -41,3 +41,8 @@ mandatory_no_lp_permission#:#You need the permission to edit the learning progre
 mandatory_lp_mode_switched#:#The learning progress mode of the course has been set to "Collection of objects" so that this object can be mandatory.
 mandatory_lp_mode_kept#:#The learning progress of the course does not use a collection of objects: the "mandatory" setting has not been applied.
 mandatory_not_possible#:#This type of object cannot be part of the learning progress of the course: the "mandatory" setting has not been applied.
+search#:#Search
+filter_by_type#:#Filter by type
+all_types#:#All
+no_matching_objects#:#No matching objects
+objects_shown#:#%s objects shown
