@@ -206,12 +206,8 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
             $subTree = $this->tree->getSubTree($this->tree->getNodeData($root_course['ref_id']));
         }
         
-        $select_options = [];
-        foreach($subTree as $obj) {
-            $select_options[$obj["ref_id"]] = $obj['title'] . " (" . $obj['type'] . " / " . $obj['last_update'] . ")";
-        }
-        natcasesort($select_options);
-        
+        $select_options = $this->buildTreeOptions($subTree, (int) ($root_course['ref_id'] ?? 0));
+
         // choose object
         $input_ref_if = new ilSelectInputGUI($this->lng->txt("object"), "card_ref_id");
         $input_ref_if->setRequired(true);
@@ -315,6 +311,47 @@ class ilCardPluginGUI extends ilPageComponentPluginGUI
 
         $form->setFormAction($this->ctrl->getFormAction($this));
         return $form;
+    }
+
+    /**
+     * Options of the object select, in tree order: each object follows its parent, indented by its
+     * depth below the root course; siblings are sorted alphabetically.
+     * ilSelectInputGUI prints the option text as HTML: titles are escaped here, the indentation is made of &nbsp;
+     */
+    private function buildTreeOptions(array $sub_tree, int $root_ref_id) : array
+    {
+        $children = [];
+        foreach ($sub_tree as $node) {
+            if ((int) $node['ref_id'] === $root_ref_id) {
+                continue;
+            }
+            $children[(int) $node['parent']][] = $node;
+        }
+
+        $options = [];
+        $root = null;
+        foreach ($sub_tree as $node) {
+            if ((int) $node['ref_id'] === $root_ref_id) {
+                $root = $node;
+                break;
+            }
+        }
+        if ($root !== null) {
+            $options[$root['ref_id']] = self::esc($root['title'] . " (" . $root['type'] . " / " . $root['last_update'] . ")");
+        }
+
+        $walk = function (int $parent_ref_id, int $level) use (&$walk, &$options, $children) : void {
+            $nodes = $children[$parent_ref_id] ?? [];
+            usort($nodes, fn($a, $b) => strnatcasecmp((string) $a['title'], (string) $b['title']));
+            foreach ($nodes as $node) {
+                $options[$node['ref_id']] = str_repeat("&nbsp;&nbsp;&nbsp;&nbsp;", $level - 1) . "&nbsp;&nbsp;└&nbsp;"
+                    . self::esc($node['title'] . " (" . $node['type'] . " / " . $node['last_update'] . ")");
+                $walk((int) $node['ref_id'], $level + 1);
+            }
+        };
+        $walk($root_ref_id, 1);
+
+        return $options;
     }
 
     protected function saveForm(ilPropertyFormGUI $form, bool $a_create) : bool
